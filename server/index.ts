@@ -1,5 +1,5 @@
 import 'dotenv/config';
-import express from 'express';
+import express, { type Response } from 'express';
 import cors from 'cors';
 import path from 'path';
 import fs from 'fs';
@@ -27,6 +27,90 @@ const app = express();
 app.use(cors());
 app.use(express.json({ limit: '2mb' }));
 
+// Active SSE clients for real-time portfolio push updates
+const sseClients = new Set<Response>();
+let syncInProgress = false;
+let lastTradeSyncAt = 0;
+
+function buildPortfolioPayload(forceDemo = false) {
+  const store = loadStore();
+  const useDemo = forceDemo || (store.connections.length === 0 && store.settings.demoMode);
+
+  if (useDemo) {
+    const demo = buildDemoPortfolio();
+    const totalEvalKrw = demo.holdings.reduce((s, h) => s + h.evalKrw, 0);
+    const totalInvestedKrw = demo.holdings.reduce((s, h) => s + h.investedKrw, 0);
+    const totalCashKrw = demo.cashBalances.reduce((s, c) => s + c.totalCashKrw, 0);
+    const totalAssetKrw = totalEvalKrw + totalCashKrw;
+    const totalProfitKrw = totalEvalKrw - totalInvestedKrw;
+    const profitRate = totalInvestedKrw > 0 ? (totalProfitKrw / totalInvestedKrw) * 100 : 0;
+    const dailyChangeKrw = demo.holdings.reduce((s, h) => s + (h.dailyChangeKrw || 0), 0);
+
+    return {
+      isDemo: true,
+      summary: {
+        totalAssetKrw,
+        totalEvalKrw,
+        totalInvestedKrw,
+        totalCashKrw,
+        totalProfitKrw,
+        profitRate: Number(profitRate.toFixed(2)),
+        dailyChangeKrw,
+        dailyChangeRate: totalEvalKrw > 0 ? Number(((dailyChangeKrw / totalEvalKrw) * 100).toFixed(2)) : 0,
+      },
+      holdings: demo.holdings,
+      cashBalances: demo.cashBalances,
+      trades: demo.trades,
+      snapshots: demo.snapshots,
+      connections: store.connections.map(toPublicConnection),
+      settings: store.settings,
+    };
+  }
+
+  const holdings = store.settings.hideZeroHoldings
+    ? store.holdings.filter((h) => h.quantity > 0)
+    : store.holdings;
+  const totalEvalKrw = holdings.reduce((s, h) => s + h.evalKrw, 0);
+  const totalInvestedKrw = holdings.reduce((s, h) => s + h.investedKrw, 0);
+  const totalCashKrw = store.cashBalances.reduce((s, c) => s + c.totalCashKrw, 0);
+  const totalAssetKrw = totalEvalKrw + totalCashKrw;
+  const totalProfitKrw = totalEvalKrw - totalInvestedKrw;
+  const profitRate = totalInvestedKrw > 0 ? (totalProfitKrw / totalInvestedKrw) * 100 : 0;
+  const dailyChangeKrw = holdings.reduce((s, h) => s + (h.dailyChangeKrw || 0), 0);
+
+  return {
+    isDemo: false,
+    summary: {
+      totalAssetKrw,
+      totalEvalKrw,
+      totalInvestedKrw,
+      totalCashKrw,
+      totalProfitKrw,
+      profitRate: Number(profitRate.toFixed(2)),
+      dailyChangeKrw,
+      dailyChangeRate: totalEvalKrw > 0 ? Number(((dailyChangeKrw / totalEvalKrw) * 100).toFixed(2)) : 0,
+    },
+    holdings,
+    cashBalances: store.cashBalances,
+    trades: store.trades,
+    snapshots: store.snapshots,
+    connections: store.connections.map(toPublicConnection),
+    settings: store.settings,
+  };
+}
+
+function broadcastPortfolio(event = 'portfolio') {
+  if (sseClients.size === 0) return;
+  const payload = JSON.stringify(buildPortfolioPayload(false));
+  for (const res of sseClients) {
+    try {
+      res.write(`event: ${event}\ndata: ${payload}\n\n`);
+    } catch {
+      sseClients.delete(res);
+    }
+  }
+}
+
 // Health check (always public for Coolify)
 app.get('/api/health', (_req, res) => {
   const store = loadStore();
@@ -34,6 +118,7 @@ app.get('/api/health', (_req, res) => {
     ok: true,
     service: 'subpan-stock',
     connections: store.connections.length,
+    liveClients: sseClients.size,
     timestamp: new Date().toISOString(),
   });
 });
@@ -45,7 +130,7 @@ app.get('/api/auth/status', (_req, res) => {
 
 app.use('/api', (req, res, next) => {
   if (!APP_PASSCODE || req.path === '/health' || req.path === '/auth/status') return next();
-  const provided = String(req.headers['x-app-passcode'] || '').trim();
+  const provided = String(req.headers['x-app-passcode'] || req.query.passcode || '').trim();
   if (provided !== APP_PASSCODE) {
     res.status(401).json({ error: 'PASSCODE_REQUIRED', message: '접근 비밀번호가 필요합니다.' });
     return;
@@ -53,7 +138,7 @@ app.use('/api', (req, res, next) => {
   next();
 });
 
-async function runSyncForConnection(conn: BrokerCredentialRecord) {
+async function runSyncForConnection(conn: BrokerCredentialRecord, includeTrades = true) {
   const store = loadStore();
   const appKey = decryptText(conn.appKeyEnc);
   const appSecret = decryptText(conn.appSecretEnc);
@@ -79,6 +164,7 @@ async function runSyncForConnection(conn: BrokerCredentialRecord) {
         appSecret,
         macAddress: conn.macAddress,
         usdKrwFallback: store.settings.usdKrwFallback,
+        includeTrades,
       });
       applySyncResult(conn.id, result);
       return { id: conn.id, ok: true, holdingsCount: result.holdings.length };
@@ -95,74 +181,56 @@ async function runSyncForConnection(conn: BrokerCredentialRecord) {
   }
 }
 
+async function runAllEnabledSync(includeTrades = true) {
+  if (syncInProgress) return [];
+  const store = loadStore();
+  const targets = store.connections.filter((c) => c.enabled);
+  if (targets.length === 0) return [];
+
+  syncInProgress = true;
+  try {
+    const results = [];
+    for (const conn of targets) {
+      results.push(await runSyncForConnection(conn, includeTrades));
+    }
+    if (includeTrades) lastTradeSyncAt = Date.now();
+    broadcastPortfolio('portfolio');
+    return results;
+  } finally {
+    syncInProgress = false;
+  }
+}
+
+// SSE Live Stream Endpoint
+app.get('/api/stream', (req, res) => {
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+
+  sseClients.add(res);
+  res.write(`event: connected\ndata: ${JSON.stringify({ ok: true, liveClients: sseClients.size })}\n\n`);
+
+  const keepAlive = setInterval(() => {
+    try {
+      res.write(`: ping ${Date.now()}\n\n`);
+    } catch {
+      clearInterval(keepAlive);
+      sseClients.delete(res);
+    }
+  }, 25_000);
+
+  req.on('close', () => {
+    clearInterval(keepAlive);
+    sseClients.delete(res);
+  });
+});
+
 // Portfolio Overview & Unified Data
 app.get('/api/portfolio', (req, res) => {
-  const store = loadStore();
   const forceDemo = req.query.demo === 'true';
-  const useDemo = forceDemo || (store.connections.length === 0 && store.settings.demoMode);
-
-  if (useDemo) {
-    const demo = buildDemoPortfolio();
-    const totalEvalKrw = demo.holdings.reduce((s, h) => s + h.evalKrw, 0);
-    const totalInvestedKrw = demo.holdings.reduce((s, h) => s + h.investedKrw, 0);
-    const totalCashKrw = demo.cashBalances.reduce((s, c) => s + c.totalCashKrw, 0);
-    const totalAssetKrw = totalEvalKrw + totalCashKrw;
-    const totalProfitKrw = totalEvalKrw - totalInvestedKrw;
-    const profitRate = totalInvestedKrw > 0 ? (totalProfitKrw / totalInvestedKrw) * 100 : 0;
-    const dailyChangeKrw = demo.holdings.reduce((s, h) => s + (h.dailyChangeKrw || 0), 0);
-
-    res.json({
-      isDemo: true,
-      summary: {
-        totalAssetKrw,
-        totalEvalKrw,
-        totalInvestedKrw,
-        totalCashKrw,
-        totalProfitKrw,
-        profitRate: Number(profitRate.toFixed(2)),
-        dailyChangeKrw,
-        dailyChangeRate: totalEvalKrw > 0 ? Number(((dailyChangeKrw / totalEvalKrw) * 100).toFixed(2)) : 0,
-      },
-      holdings: demo.holdings,
-      cashBalances: demo.cashBalances,
-      trades: demo.trades,
-      snapshots: demo.snapshots,
-      connections: store.connections.map(toPublicConnection),
-      settings: store.settings,
-    });
-    return;
-  }
-
-  const holdings = store.settings.hideZeroHoldings
-    ? store.holdings.filter((h) => h.quantity > 0)
-    : store.holdings;
-  const totalEvalKrw = holdings.reduce((s, h) => s + h.evalKrw, 0);
-  const totalInvestedKrw = holdings.reduce((s, h) => s + h.investedKrw, 0);
-  const totalCashKrw = store.cashBalances.reduce((s, c) => s + c.totalCashKrw, 0);
-  const totalAssetKrw = totalEvalKrw + totalCashKrw;
-  const totalProfitKrw = totalEvalKrw - totalInvestedKrw;
-  const profitRate = totalInvestedKrw > 0 ? (totalProfitKrw / totalInvestedKrw) * 100 : 0;
-  const dailyChangeKrw = holdings.reduce((s, h) => s + (h.dailyChangeKrw || 0), 0);
-
-  res.json({
-    isDemo: false,
-    summary: {
-      totalAssetKrw,
-      totalEvalKrw,
-      totalInvestedKrw,
-      totalCashKrw,
-      totalProfitKrw,
-      profitRate: Number(profitRate.toFixed(2)),
-      dailyChangeKrw,
-      dailyChangeRate: totalEvalKrw > 0 ? Number(((dailyChangeKrw / totalEvalKrw) * 100).toFixed(2)) : 0,
-    },
-    holdings,
-    cashBalances: store.cashBalances,
-    trades: store.trades,
-    snapshots: store.snapshots,
-    connections: store.connections.map(toPublicConnection),
-    settings: store.settings,
-  });
+  res.json(buildPortfolioPayload(forceDemo));
 });
 
 // Brokerage Connections CRUD
@@ -215,14 +283,16 @@ app.post('/api/connections', async (req, res) => {
 
   let syncResult = null;
   if (syncNow) {
-    syncResult = await runSyncForConnection(conn);
+    syncResult = await runSyncForConnection(conn, true);
   }
+  broadcastPortfolio('portfolio');
   const refreshed = loadStore().connections.find((c) => c.id === conn.id) || conn;
   res.json({ ok: true, connection: toPublicConnection(refreshed), syncResult });
 });
 
 app.delete('/api/connections/:id', (req, res) => {
   deleteConnection(req.params.id);
+  broadcastPortfolio('portfolio');
   res.json({ ok: true });
 });
 
@@ -230,23 +300,24 @@ app.delete('/api/connections/:id', (req, res) => {
 app.post('/api/sync', async (req, res) => {
   const store = loadStore();
   const targetId = req.body?.connectionId as string | undefined;
-  const targets = targetId
-    ? store.connections.filter((c) => c.id === targetId)
-    : store.connections.filter((c) => c.enabled);
 
-  if (targets.length === 0) {
-    res.json({ ok: true, results: [], message: '연동된 증권사가 없습니다.' });
+  if (targetId) {
+    const conn = store.connections.find((c) => c.id === targetId);
+    if (!conn) {
+      res.status(404).json({ ok: false, error: '연동 정보를 찾을 수 없습니다.' });
+      return;
+    }
+    const result = await runSyncForConnection(conn, true);
+    broadcastPortfolio('portfolio');
+    res.json({ ok: true, results: [result] });
     return;
   }
 
-  const results = [];
-  for (const conn of targets) {
-    results.push(await runSyncForConnection(conn));
-  }
+  const results = await runAllEnabledSync(true);
   res.json({ ok: true, results });
 });
 
-// Manual trade logging (for brokers with partial history or custom notes)
+// Manual trade logging
 app.post('/api/trades', (req, res) => {
   const store = loadStore();
   const b = req.body || {};
@@ -271,6 +342,7 @@ app.post('/api/trades', (req, res) => {
   };
   store.trades.unshift(record);
   saveStore(store);
+  broadcastPortfolio('portfolio');
   res.json({ ok: true, trade: record });
 });
 
@@ -278,14 +350,21 @@ app.delete('/api/trades/:id', (req, res) => {
   const store = loadStore();
   store.trades = store.trades.filter((t) => t.id !== req.params.id);
   saveStore(store);
+  broadcastPortfolio('portfolio');
   res.json({ ok: true });
 });
 
-// Settings
+// Settings (including liveSyncSeconds)
 app.patch('/api/settings', (req, res) => {
   const store = loadStore();
-  store.settings = { ...store.settings, ...(req.body || {}) };
+  const body = req.body || {};
+  if (body.liveSyncSeconds !== undefined) {
+    const val = Number(body.liveSyncSeconds);
+    body.liveSyncSeconds = val <= 0 ? 0 : Math.max(10, Math.min(3600, val));
+  }
+  store.settings = { ...store.settings, ...body };
   saveStore(store);
+  broadcastPortfolio('portfolio');
   res.json({ ok: true, settings: store.settings });
 });
 
@@ -298,21 +377,34 @@ if (fs.existsSync(publicDir)) {
   });
 }
 
-// Background auto-sync interval
+// Adaptive Real-Time Auto-Sync Scheduler (checks every 5s)
+let lastAutoTickAt = 0;
 setInterval(async () => {
   const store = loadStore();
-  if (store.settings.autoSyncMinutes <= 0 || store.connections.length === 0) return;
-  const thresholdMs = store.settings.autoSyncMinutes * 60_000;
+  if (store.connections.length === 0 || syncInProgress) return;
+
   const now = Date.now();
-  for (const conn of store.connections) {
-    if (!conn.enabled) continue;
-    const last = conn.lastSyncedAt ? new Date(conn.lastSyncedAt).getTime() : 0;
-    if (now - last >= thresholdMs) {
-      console.log(`[AutoSync] Syncing ${conn.label} (${conn.broker})...`);
-      await runSyncForConnection(conn);
+  const hasViewers = sseClients.size > 0;
+
+  if (hasViewers && store.settings.liveSyncSeconds > 0) {
+    const intervalMs = Math.max(10, store.settings.liveSyncSeconds) * 1000;
+    if (now - lastAutoTickAt >= intervalMs) {
+      lastAutoTickAt = now;
+      const includeTrades = now - lastTradeSyncAt >= 5 * 60_000; // Full trade history every 5 min
+      await runAllEnabledSync(includeTrades);
+    }
+    return;
+  }
+
+  // Background idle sync (records daily snapshots even when browser is closed)
+  if (store.settings.autoSyncMinutes > 0) {
+    const idleMs = store.settings.autoSyncMinutes * 60_000;
+    if (now - lastAutoTickAt >= idleMs) {
+      lastAutoTickAt = now;
+      await runAllEnabledSync(true);
     }
   }
-}, 60_000);
+}, 5_000);
 
 app.listen(PORT, '0.0.0.0', () => {
   console.log(`Subpan Stock server listening on http://0.0.0.0:${PORT}`);

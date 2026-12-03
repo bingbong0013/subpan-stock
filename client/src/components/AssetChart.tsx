@@ -62,20 +62,20 @@ export function AssetChart({ snapshots, brokerFilter }: Props) {
 
   if (chartData.length === 0) {
     return (
-      <div className="toss-card p-6 flex flex-col items-center justify-center min-h-[260px] text-center">
+      <div className="toss-card p-5 sm:p-6 h-full flex flex-col items-center justify-center min-h-[320px] text-center">
         <p className="text-[15px] font-semibold text-[#4E5968]">잔고 추이 데이터가 아직 없어요</p>
-        <p className="text-[13px] text-[#8B95A1] mt-1">증권사를 연동하고 동기화하면 매일 자산 변화가 자동으로 기록됩니다.</p>
+        <p className="text-[13px] text-[#8B95A1] mt-1">증권사를 연동하고 동기화하면 자산 변화가 자동으로 기록됩니다.</p>
       </div>
     );
   }
 
   return (
-    <div className="toss-card p-6">
+    <div className="toss-card p-5 sm:p-6 h-full flex flex-col">
       <div className="flex flex-wrap items-center justify-between gap-3 mb-5">
-        <div>
-          <p className="text-[13px] font-medium text-[#6B7684]">자산 추이</p>
-          <div className="flex items-baseline gap-2 mt-1">
-            <span className={`text-[18px] font-bold tabular-nums ${trendColorClass(periodDelta.diff)}`}>
+        <div className="min-w-0">
+          <p className="text-[13px] font-semibold text-[#6B7684]">자산 추이</p>
+          <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 mt-1">
+            <span className={`text-[18px] sm:text-[20px] font-bold tabular-nums ${trendColorClass(periodDelta.diff)}`}>
               {formatKrw(periodDelta.diff, true)}
             </span>
             <span className={`text-[13px] font-semibold tabular-nums ${trendColorClass(periodDelta.rate)}`}>
@@ -85,7 +85,7 @@ export function AssetChart({ snapshots, brokerFilter }: Props) {
           </div>
         </div>
 
-        <div className="flex items-center bg-[#F2F4F6] p-1 rounded-xl">
+        <div className="flex items-center bg-[#F2F4F6] p-1 rounded-xl shrink-0">
           {([
             ['1W', '1주'],
             ['1M', '1개월'],
@@ -95,7 +95,7 @@ export function AssetChart({ snapshots, brokerFilter }: Props) {
             <button
               key={key}
               onClick={() => setRange(key)}
-              className={`px-3 py-1.5 text-[12px] font-semibold rounded-lg transition-all cursor-pointer ${
+              className={`px-2.5 sm:px-3 py-1.5 text-[12px] font-semibold rounded-lg transition-all cursor-pointer ${
                 range === key
                   ? 'bg-white text-[#191F28] shadow-xs'
                   : 'text-[#6B7684] hover:text-[#191F28]'
@@ -107,9 +107,9 @@ export function AssetChart({ snapshots, brokerFilter }: Props) {
         </div>
       </div>
 
-      <div className="h-[230px] w-full">
+      <div className="flex-1 min-h-[240px] w-full">
         <ResponsiveContainer width="100%" height="100%">
-          <AreaChart data={chartData} margin={{ top: 8, right: 6, left: -12, bottom: 0 }}>
+          <AreaChart data={chartData} margin={{ top: 8, right: 8, left: -12, bottom: 0 }}>
             <defs>
               <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
                 <stop offset="0%" stopColor={strokeColor} stopOpacity={0.22} />

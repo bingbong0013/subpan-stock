@@ -8,6 +8,37 @@ export function setPasscode(code: string) {
   else sessionStorage.removeItem('subpan_passcode');
 }
 
+export function getPasscode(): string {
+  return passcode;
+}
+
+export function subscribePortfolioStream(
+  onPortfolio: (data: PortfolioPayload) => void,
+  onStatus?: (connected: boolean) => void,
+): () => void {
+  const qs = passcode ? `?passcode=${encodeURIComponent(passcode)}` : '';
+  const es = new EventSource(`/api/stream${qs}`);
+
+  es.addEventListener('connected', () => onStatus?.(true));
+  es.addEventListener('portfolio', (ev) => {
+    try {
+      const parsed = JSON.parse((ev as MessageEvent).data) as PortfolioPayload;
+      onPortfolio(parsed);
+      onStatus?.(true);
+    } catch {
+      // ignore malformed event
+    }
+  });
+  es.onerror = () => {
+    onStatus?.(false);
+  };
+
+  return () => {
+    onStatus?.(false);
+    es.close();
+  };
+}
+
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
   const headers: Record<string, string> = {
     'content-type': 'application/json',

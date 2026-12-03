@@ -147,6 +147,7 @@ export async function syncMeritzAccount(params: {
   appSecret: string;
   macAddress?: string;
   usdKrwFallback: number;
+  includeTrades?: boolean;
 }): Promise<{
   holdings: Holding[];
   cash: CashBalance;
@@ -278,105 +279,107 @@ export async function syncMeritzAccount(params: {
     }
   }
 
-  // 4) Trade & Transaction History
+  // 4) Trade & Transaction History (skipped on fast live-price ticks to save API quota)
   const trades: TradeRecord[] = [];
-  const today = new Date();
-  const ninetyDaysAgo = new Date(today.getTime() - 90 * 86400_000);
+  if (params.includeTrades !== false) {
+    const today = new Date();
+    const ninetyDaysAgo = new Date(today.getTime() - 90 * 86400_000);
 
-  // 4a) Overseas order executions (supports wide date range!)
-  const ovsOrders = await meritzGet(params.appKey, params.appSecret, mac, '/trading/v1/overseas/orders/history', {
-    oder_sta_date: formatYmd(ninetyDaysAgo),
-    oder_fin_date: formatYmd(today),
-    cntg_cls_code: '1', // Executed only
-  }).catch(() => null);
+    // 4a) Overseas order executions (supports wide date range!)
+    const ovsOrders = await meritzGet(params.appKey, params.appSecret, mac, '/trading/v1/overseas/orders/history', {
+      oder_sta_date: formatYmd(ninetyDaysAgo),
+      oder_fin_date: formatYmd(today),
+      cntg_cls_code: '1', // Executed only
+    }).catch(() => null);
 
-  if (Array.isArray(ovsOrders)) {
-    for (const o of ovsOrders) {
-      const qty = num(o.cntg_dqty);
-      if (qty <= 0) continue;
-      const side = str(o.seln_byov_clcd) === '1' ? 'SELL' : 'BUY';
-      const symbol = str(o.iscd).split('.')[0];
-      const price = num(o.cntg_crnc_prc);
-      const amtNative = num(o.cntg_camt) || price * qty;
-      const currency = str(o.crcd) || 'USD';
-      const executedAt = str(o.cntg_ymdh) || str(o.oder_exec_ymdh) || str(o.oder_date);
+    if (Array.isArray(ovsOrders)) {
+      for (const o of ovsOrders) {
+        const qty = num(o.cntg_dqty);
+        if (qty <= 0) continue;
+        const side = str(o.seln_byov_clcd) === '1' ? 'SELL' : 'BUY';
+        const symbol = str(o.iscd).split('.')[0];
+        const price = num(o.cntg_crnc_prc);
+        const amtNative = num(o.cntg_camt) || price * qty;
+        const currency = str(o.crcd) || 'USD';
+        const executedAt = str(o.cntg_ymdh) || str(o.oder_exec_ymdh) || str(o.oder_date);
 
-      trades.push({
-        id: `meritz:ovs:${str(o.oder_date)}:${str(o.oder_no)}:${str(o.cntg_no)}`,
-        connectionId: params.connectionId,
-        broker: 'meritz',
-        brokerLabel: params.label,
-        market: currency === 'USD' ? 'US' : 'GLOBAL',
-        type: side,
-        symbol,
-        name: str(o.kor_isnm) || symbol,
-        quantity: qty,
-        price,
-        currency,
-        amountKrw: Math.round(amtNative * params.usdKrwFallback),
-        feeKrw: 0,
-        taxKrw: 0,
-        executedAt,
-        source: 'api',
-      });
+        trades.push({
+          id: `meritz:ovs:${str(o.oder_date)}:${str(o.oder_no)}:${str(o.cntg_no)}`,
+          connectionId: params.connectionId,
+          broker: 'meritz',
+          brokerLabel: params.label,
+          market: currency === 'USD' ? 'US' : 'GLOBAL',
+          type: side,
+          symbol,
+          name: str(o.kor_isnm) || symbol,
+          quantity: qty,
+          price,
+          currency,
+          amountKrw: Math.round(amtNative * params.usdKrwFallback),
+          feeKrw: 0,
+          taxKrw: 0,
+          executedAt,
+          source: 'api',
+        });
+      }
     }
-  }
 
-  // 4b) Account transactions (includes domestic trades, dividends, deposits, withdrawals!)
-  const txRows = await meritzGet(params.appKey, params.appSecret, mac, '/accounts/v1/me/transactions', {
-    from: formatYmd(ninetyDaysAgo),
-    to: formatYmd(today),
-  }).catch(() => null);
+    // 4b) Account transactions (includes domestic trades, dividends, deposits, withdrawals!)
+    const txRows = await meritzGet(params.appKey, params.appSecret, mac, '/accounts/v1/me/transactions', {
+      from: formatYmd(ninetyDaysAgo),
+      to: formatYmd(today),
+    }).catch(() => null);
 
-  if (Array.isArray(txRows)) {
-    for (const t of txRows) {
-      if (str(t.cncl_yn) === 'Y') continue;
-      const smcdName = str(t.smcd_name);
-      const rawCode = str(t.iscd);
-      const isOverseas = rawCode.includes('.');
-      const symbol = isOverseas ? rawCode.split('.')[0] : rawCode.replace(/^A/i, '');
-      const name = str(t.kor_isnm) || smcdName || '계좌 거래';
+    if (Array.isArray(txRows)) {
+      for (const t of txRows) {
+        if (str(t.cncl_yn) === 'Y') continue;
+        const smcdName = str(t.smcd_name);
+        const rawCode = str(t.iscd);
+        const isOverseas = rawCode.includes('.');
+        const symbol = isOverseas ? rawCode.split('.')[0] : rawCode.replace(/^A/i, '');
+        const name = str(t.kor_isnm) || smcdName || '계좌 거래';
 
-      let type: TradeRecord['type'] = 'OTHER';
-      if (/매수/.test(smcdName)) type = 'BUY';
-      else if (/매도/.test(smcdName)) type = 'SELL';
-      else if (/배당/.test(smcdName)) type = 'DIVIDEND';
-      else if (/입금|이체입/.test(smcdName)) type = 'DEPOSIT';
-      else if (/출금|이체출/.test(smcdName)) type = 'WITHDRAW';
+        let type: TradeRecord['type'] = 'OTHER';
+        if (/매수/.test(smcdName)) type = 'BUY';
+        else if (/매도/.test(smcdName)) type = 'SELL';
+        else if (/배당/.test(smcdName)) type = 'DIVIDEND';
+        else if (/입금|이체입/.test(smcdName)) type = 'DEPOSIT';
+        else if (/출금|이체출/.test(smcdName)) type = 'WITHDRAW';
 
-      // Avoid duplicating overseas BUY/SELL already captured by ovs_orders_history
-      if (isOverseas && (type === 'BUY' || type === 'SELL') && trades.length > 0) continue;
+        // Avoid duplicating overseas BUY/SELL already captured by ovs_orders_history
+        if (isOverseas && (type === 'BUY' || type === 'SELL') && trades.length > 0) continue;
 
-      const qty = num(t.if_tr_qty ?? t.tr_qty ?? 0);
-      const price = num(t.byng_unpr ?? 0);
-      const amtKrw = Math.abs(num(t.if_fee_excl_amt ?? t.tr_amt ?? 0)) || Math.round(qty * price);
-      const feeKrw = num(t.deal_fee) + num(t.fee);
-      const taxKrw = num(t.trtx) + num(t.intx) + num(t.rstx) + num(t.srtx);
-      const dateStr = str(t.tr_date ?? t.deal_date ?? '');
-      const formattedDate =
-        dateStr.length === 8
-          ? `${dateStr.slice(0, 4)}-${dateStr.slice(4, 6)}-${dateStr.slice(6, 8)}`
-          : nowIso.slice(0, 10);
+        const qty = num(t.if_tr_qty ?? t.tr_qty ?? 0);
+        const price = num(t.byng_unpr ?? 0);
+        const amtKrw = Math.abs(num(t.if_fee_excl_amt ?? t.tr_amt ?? 0)) || Math.round(qty * price);
+        const feeKrw = num(t.deal_fee) + num(t.fee);
+        const taxKrw = num(t.trtx) + num(t.intx) + num(t.rstx) + num(t.srtx);
+        const dateStr = str(t.tr_date ?? t.deal_date ?? '');
+        const formattedDate =
+          dateStr.length === 8
+            ? `${dateStr.slice(0, 4)}-${dateStr.slice(4, 6)}-${dateStr.slice(6, 8)}`
+            : nowIso.slice(0, 10);
 
-      trades.push({
-        id: `meritz:tx:${str(t.tran_srno)}:${dateStr}:${symbol}`,
-        connectionId: params.connectionId,
-        broker: 'meritz',
-        brokerLabel: params.label,
-        market: isOverseas ? 'US' : 'KR',
-        type,
-        symbol: symbol || '-',
-        name,
-        quantity: qty,
-        price,
-        currency: isOverseas ? 'USD' : 'KRW',
-        amountKrw: amtKrw,
-        feeKrw,
-        taxKrw,
-        executedAt: formattedDate,
-        note: smcdName,
-        source: 'api',
-      });
+        trades.push({
+          id: `meritz:tx:${str(t.tran_srno)}:${dateStr}:${symbol}`,
+          connectionId: params.connectionId,
+          broker: 'meritz',
+          brokerLabel: params.label,
+          market: isOverseas ? 'US' : 'KR',
+          type,
+          symbol: symbol || '-',
+          name,
+          quantity: qty,
+          price,
+          currency: isOverseas ? 'USD' : 'KRW',
+          amountKrw: amtKrw,
+          feeKrw,
+          taxKrw,
+          executedAt: formattedDate,
+          note: smcdName,
+          source: 'api',
+        });
+      }
     }
   }
 

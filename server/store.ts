@@ -19,6 +19,7 @@ const STORE_FILE = path.join(DATA_DIR, 'store.json');
 
 const DEFAULT_SETTINGS: AppSettings = {
   autoSyncMinutes: 30,
+  liveSyncSeconds: 30,
   usdKrwFallback: 1385,
   hideZeroHoldings: true,
   demoMode: true,
@@ -145,7 +146,19 @@ export function upsertConnection(input: {
   macAddress?: string;
 }): BrokerCredentialRecord {
   const store = loadStore();
-  const existing = input.id ? store.connections.find((c) => c.id === input.id) : undefined;
+  let existing = input.id ? store.connections.find((c) => c.id === input.id) : undefined;
+  if (!existing && input.appKey.trim()) {
+    // Prevent duplicate entries for the same broker + appKey
+    const trimmedKey = input.appKey.trim();
+    existing = store.connections.find((c) => {
+      if (c.broker !== input.broker) return false;
+      try {
+        return decryptText(c.appKeyEnc) === trimmedKey;
+      } catch {
+        return false;
+      }
+    });
+  }
 
   if (existing) {
     existing.label = input.label?.trim() || existing.label;

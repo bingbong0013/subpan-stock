@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react';
 import { Cell, Pie, PieChart, ResponsiveContainer, Tooltip } from 'recharts';
 import type { CashBalance, Holding } from '../lib/types';
-import { formatKrw } from '../lib/format';
+import { formatKrw, formatShortKrw } from '../lib/format';
 
 interface Props {
   holdings: Holding[];
@@ -42,14 +42,14 @@ export function AllocationCard({ holdings, cashBalances }: Props) {
       ].filter((x) => x.value > 0);
     }
 
-    // Top 5 stocks + 기타
+    // Top 4 stocks + 기타 (keeps legend compact so card height matches AssetChart)
     const sorted = [...holdings].sort((a, b) => b.evalKrw - a.evalKrw);
-    const top = sorted.slice(0, 5).map((h, i) => ({
+    const top = sorted.slice(0, 4).map((h, i) => ({
       name: h.name,
       value: h.evalKrw,
       color: COLORS[i % COLORS.length],
     }));
-    const rest = sorted.slice(5).reduce((s, h) => s + h.evalKrw, 0);
+    const rest = sorted.slice(4).reduce((s, h) => s + h.evalKrw, 0);
     if (rest > 0) top.push({ name: '기타 종목', value: rest, color: '#B0B8C1' });
     return top;
   }, [holdings, cashBalances, mode]);
@@ -57,10 +57,10 @@ export function AllocationCard({ holdings, cashBalances }: Props) {
   const total = items.reduce((s, x) => s + x.value, 0);
 
   return (
-    <div className="toss-card p-6 flex flex-col justify-between">
-      <div className="flex items-center justify-between gap-2 mb-4">
-        <p className="text-[15px] font-bold text-[#191F28]">자산 구성</p>
-        <div className="flex items-center bg-[#F2F4F6] p-1 rounded-xl">
+    <div className="toss-card p-5 sm:p-6 h-full flex flex-col justify-between">
+      <div className="flex items-center justify-between gap-2 mb-3">
+        <p className="text-[15px] font-bold text-[#191F28] shrink-0">자산 구성</p>
+        <div className="flex items-center bg-[#F2F4F6] p-1 rounded-xl shrink-0">
           {([
             ['market', '자산군'],
             ['broker', '증권사'],
@@ -70,7 +70,7 @@ export function AllocationCard({ holdings, cashBalances }: Props) {
               key={k}
               onClick={() => setMode(k)}
               className={`px-2.5 py-1 text-[11px] font-semibold rounded-lg transition-all cursor-pointer ${
-                mode === k ? 'bg-white text-[#191F28] shadow-xs' : 'text-[#6B7684]'
+                mode === k ? 'bg-white text-[#191F28] shadow-xs' : 'text-[#6B7684] hover:text-[#191F28]'
               }`}
             >
               {label}
@@ -80,20 +80,23 @@ export function AllocationCard({ holdings, cashBalances }: Props) {
       </div>
 
       {total === 0 ? (
-        <div className="h-[180px] flex items-center justify-center text-[13px] text-[#8B95A1]">
+        <div className="flex-1 min-h-[240px] flex items-center justify-center text-[13px] text-[#8B95A1]">
           표시할 자산이 없습니다.
         </div>
       ) : (
-        <div className="grid grid-cols-1 sm:grid-cols-5 items-center gap-4">
-          <div className="sm:col-span-2 h-[165px]">
+        <div className="flex-1 flex flex-col justify-between gap-4">
+          {/* Centered responsive donut chart — percentage radii guarantee zero clipping on any viewport */}
+          <div className="relative w-full h-[168px] flex items-center justify-center">
             <ResponsiveContainer width="100%" height="100%">
-              <PieChart>
+              <PieChart margin={{ top: 4, right: 4, bottom: 4, left: 4 }}>
                 <Pie
                   data={items}
                   dataKey="value"
                   nameKey="name"
-                  innerRadius={48}
-                  outerRadius={72}
+                  cx="50%"
+                  cy="50%"
+                  innerRadius="56%"
+                  outerRadius="86%"
                   paddingAngle={2.5}
                   strokeWidth={0}
                 >
@@ -114,14 +117,21 @@ export function AllocationCard({ holdings, cashBalances }: Props) {
                 />
               </PieChart>
             </ResponsiveContainer>
+            <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center text-center">
+              <span className="text-[11px] font-medium text-[#8B95A1]">합계</span>
+              <span className="text-[14px] font-extrabold text-[#191F28] tabular-nums mt-0.5">
+                {formatShortKrw(total)}
+              </span>
+            </div>
           </div>
 
-          <div className="sm:col-span-3 space-y-2.5">
+          {/* Clean full-width legend rows */}
+          <div className="space-y-2.5">
             {items.map((item) => {
               const pct = total > 0 ? (item.value / total) * 100 : 0;
               return (
                 <div key={item.name} className="space-y-1">
-                  <div className="flex items-center justify-between text-[13px]">
+                  <div className="flex items-center justify-between gap-2 text-[13px]">
                     <div className="flex items-center gap-2 min-w-0">
                       <span className="w-2.5 h-2.5 rounded-full shrink-0" style={{ backgroundColor: item.color }} />
                       <span className="font-medium text-[#333D4B] truncate">{item.name}</span>

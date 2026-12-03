@@ -100,6 +100,7 @@ export interface BalanceSnapshot {
 
 export interface AppSettings {
   autoSyncMinutes: number;
+  liveSyncSeconds: number; // Real-time sync interval when UI is open (0 = manual only)
   usdKrwFallback: number;
   hideZeroHoldings: boolean;
   demoMode: boolean;

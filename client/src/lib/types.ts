@@ -101,6 +101,7 @@ export interface PortfolioPayload {
   connections: BrokerPublicInfo[];
   settings: {
     autoSyncMinutes: number;
+    liveSyncSeconds: number;
     usdKrwFallback: number;
     hideZeroHoldings: boolean;
     demoMode: boolean;
