@@ -210,20 +210,32 @@ export async function syncNamuhAccount(params: {
 
     const o0 = krData?.Output_0 && !Array.isArray(krData.Output_0) ? krData.Output_0 : (krData?.Output_0?.[0] || {});
     krwDeposit = num(o0.dca ?? o0.dnca_tot_amt ?? o0.deposit ?? 0);
-    d2Deposit = num(o0.d2_dca ?? o0.prvs_rcdl_excc_amt ?? krwDeposit);
+    d2Deposit = num(o0.nxt2_dd_dca ?? o0.d2_dca ?? o0.prvs_rcdl_excc_amt ?? krwDeposit);
 
     const rows = Array.isArray(krData?.Output_1) ? krData.Output_1 : [];
+    if (rows.length === 0 && krData?.rsp_msg) {
+      console.log(`[Namuh] KR balance empty (${targetAccount}): [${krData.rsp_cd}] ${krData.rsp_msg}`);
+    }
     for (const r of rows) {
-      const qty = num(r.bnc_qty ?? r.hldg_qty ?? r.rmnd_qty ?? r.qty);
+      const qty = num(r.itg_bnc_qty ?? r.rsdl_qty ?? r.bnc_qty ?? r.hldg_qty ?? r.rmnd_qty ?? r.qty);
       if (qty <= 0) continue;
       const symbol = str(r.iem_cd ?? r.pdno ?? r.iscd).replace(/^A/i, '');
       const name = str(r.iem_nm ?? r.prdt_name ?? r.isnm) || symbol;
-      const avgPrice = num(r.bnc_avg_p ?? r.pchs_avg_pric ?? r.avg_prc ?? r.byng_unpr);
-      const currentPrice = num(r.cur_p ?? r.prpr ?? r.now_prc ?? r.psnt_prc);
-      const investedKrw = num(r.pchs_amt ?? r.byng_amt) || Math.round(avgPrice * qty);
-      const evalKrw = num(r.evl_amt ?? r.evlu_amt ?? r.vltn_amt) || Math.round(currentPrice * qty);
-      const profitKrw = num(r.evl_ls_amt ?? r.evlu_pfls_amt ?? r.vltn_prls_amt) || (evalKrw - investedKrw);
-      const profitRate = num(r.evl_ls_rt ?? r.evlu_pfls_rt ?? r.ert) || (investedKrw > 0 ? (profitKrw / investedKrw) * 100 : 0);
+      const avgPrice = num(r.phs_pr ?? r.bnc_avg_p ?? r.pchs_avg_pric ?? r.avg_prc ?? r.byng_unpr);
+      const currentPrice = num(r.now_pr ?? r.cur_p ?? r.prpr ?? r.now_prc ?? r.psnt_prc);
+      const evalKrw = num(r.eal_amt ?? r.evl_amt ?? r.evlu_amt ?? r.vltn_amt) || Math.round(currentPrice * qty);
+      const rawProfit = r.eal_pls_amt ?? r.evl_ls_amt ?? r.evlu_pfls_amt ?? r.vltn_prls_amt;
+      const investedKrw =
+        num(r.pchs_amt ?? r.byng_amt) ||
+        (avgPrice > 0 ? Math.round(avgPrice * qty) : rawProfit !== undefined ? evalKrw - num(rawProfit) : evalKrw);
+      const profitKrw = rawProfit !== undefined ? num(rawProfit) : evalKrw - investedKrw;
+      const rawRate = r.pft_rt ?? r.evl_ls_rt ?? r.evlu_pfls_rt ?? r.ert;
+      const profitRate =
+        rawRate !== undefined && str(rawRate) !== ''
+          ? num(rawRate)
+          : investedKrw > 0
+            ? (profitKrw / investedKrw) * 100
+            : 0;
 
       holdings.push({
         id: `${params.connectionId}:KR:${symbol}`,
@@ -266,29 +278,47 @@ export async function syncNamuhAccount(params: {
     );
 
     const o0 = gbData?.Output_0 && !Array.isArray(gbData.Output_0) ? gbData.Output_0 : (gbData?.Output_0?.[0] || {});
+    const rows = Array.isArray(gbData?.Output_1) ? gbData.Output_1 : [];
+    if (rows.length === 0 && gbData?.rsp_msg) {
+      console.log(`[Namuh] US balance empty (${targetAccount}): [${gbData.rsp_cd}] ${gbData.rsp_msg}`);
+    }
+
+    // Fallback KRW deposit from overseas response if domestic deposit was 0
+    if (krwDeposit === 0 && num(o0.krw_dca) > 0) {
+      krwDeposit = num(o0.krw_dca);
+      if (d2Deposit === 0) d2Deposit = krwDeposit;
+    }
+
+    const firstRowFx = rows.length > 0 ? num(rows[0].tdt_sby_bse_xcg_rt ?? rows[0].phs_xcg_rt) : 0;
+    const fxRate = num(o0.tdt_sby_bse_xcg_rt ?? o0.bas_exrt ?? o0.exrt) || firstRowFx || params.usdKrwFallback;
     const usdCash = num(o0.fc_dca ?? o0.frcr_dncl_amt ?? o0.usd_dca ?? 0);
-    const fxRate = num(o0.bas_exrt ?? o0.exrt ?? params.usdKrwFallback) || params.usdKrwFallback;
     if (usdCash > 0) {
       const krwVal = Math.round(usdCash * fxRate);
       fxDepositKrw += krwVal;
       fxBreakdown.push({ currency: 'USD', amount: usdCash, krwValue: krwVal, fxRate });
     }
 
-    const rows = Array.isArray(gbData?.Output_1) ? gbData.Output_1 : [];
     for (const r of rows) {
-      const qty = num(r.bnc_qty ?? r.ovrs_cblc_qty ?? r.rmnd_qty ?? r.qty);
+      const qty = num(r.cns_bse_bnc_qty ?? r.sll_pbl_qty1 ?? r.bnc_qty ?? r.ovrs_cblc_qty ?? r.rmnd_qty ?? r.qty);
       if (qty <= 0) continue;
       const symbol = str(r.iem_cd ?? r.ovrs_pdno ?? r.symb);
       const name = str(r.iem_nm ?? r.ovrs_item_name ?? r.isnm) || symbol;
-      const rowFx = num(r.bas_exrt ?? r.exrt ?? fxRate) || fxRate;
-      const avgPrice = num(r.fc_avg_p ?? r.pchs_avg_pric ?? r.avg_prc);
-      const currentPrice = num(r.fc_cur_p ?? r.now_pric2 ?? r.cur_p);
-      const investedUsd = num(r.fc_pchs_amt ?? r.frcr_pchs_amt1) || avgPrice * qty;
-      const evalUsd = num(r.fc_evl_amt ?? r.ovrs_stck_evlu_amt) || currentPrice * qty;
-      const investedKrw = num(r.won_pchs_amt) || Math.round(investedUsd * rowFx);
-      const evalKrw = num(r.won_evl_amt) || Math.round(evalUsd * rowFx);
-      const profitKrw = evalKrw - investedKrw;
-      const profitRate = num(r.evl_ls_rt ?? r.evlu_pfls_rt) || (investedUsd > 0 ? ((evalUsd - investedUsd) / investedUsd) * 100 : 0);
+      const rowFx = num(r.tdt_sby_bse_xcg_rt ?? r.phs_xcg_rt ?? r.bas_exrt ?? r.exrt) || fxRate;
+      const avgPrice = num(r.fc_avg_phs_pr ?? r.fc_phs_uit_pr ?? r.fc_avg_p ?? r.pchs_avg_pric ?? r.avg_prc);
+      const currentPrice = num(r.fc_sec_end_pr ?? r.fc_cur_p ?? r.now_pric2 ?? r.cur_p);
+      const investedUsd = num(r.fc_abk_amt ?? r.fc_pchs_amt ?? r.frcr_pchs_amt1) || avgPrice * qty;
+      const evalUsd = num(r.fc_eal_amt ?? r.fc_evl_amt ?? r.ovrs_stck_evlu_amt) || currentPrice * qty;
+      const investedKrw = num(r.krw_abk_amt1 ?? r.won_pchs_amt) || Math.round(investedUsd * rowFx);
+      const evalKrw = num(r.krw_eal_amt ?? r.won_evl_amt) || Math.round(evalUsd * rowFx);
+      const rawProfitKrw = r.krw_eal_pls_amt;
+      const profitKrw = rawProfitKrw !== undefined && str(rawProfitKrw) !== '' ? num(rawProfitKrw) : evalKrw - investedKrw;
+      const rawRate = r.eal_pft_rt ?? r.eal_pft_rt1 ?? r.evl_ls_rt ?? r.evlu_pfls_rt;
+      const profitRate =
+        rawRate !== undefined && str(rawRate) !== ''
+          ? num(rawRate)
+          : investedUsd > 0
+            ? ((evalUsd - investedUsd) / investedUsd) * 100
+            : 0;
 
       holdings.push({
         id: `${params.connectionId}:US:${symbol}`,
